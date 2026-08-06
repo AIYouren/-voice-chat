@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 运行时状态
+.status
+logs/
+
+# 测试音频(用户私人录音, 不进仓库)
+*.wav
+*.mp3
+*.m4a
+*.flac
+*.ogg
+
+# 编辑器
+.vscode/
+.idea/
+*.swp
+
+# 系统
+.DS_Store
+Thumbs.db

@@ -1,0 +1,8 @@
+funasr>=1.1.0
+torch>=2.0
+torchaudio>=2.0
+soundfile>=0.12
+modelscope>=1.14
+pyperclip>=1.8
+pynput>=1.7
+faster-whisper>=1.0

@@ -37,7 +37,26 @@ _model = None  # 全局单例: FunASR pipeline (VAD + ASR + 标点)
 # seaco:    SEACO Paraformer Large (纯中文最强 + 热词)
 # sensevoice: SenseVoiceSmall (多语言, 需先下载 ~900MB)
 # 用环境变量 VOICE_ENGINE 切换:  VOICE_ENGINE=seaco python funasr_server.py
-ENGINE = os.environ.get("VOICE_ENGINE", "whisper")
+# 默认 seaco: 纯中文最强 + 热词硬解码; 英文场景显式设 VOICE_ENGINE=whisper
+ENGINE = os.environ.get("VOICE_ENGINE", "seaco")
+
+
+def _t2s(text: str) -> str:
+    """繁体转简体(LCMapStringW, 零依赖, 失败时原样返回)。"""
+    if not text:
+        return text
+    try:
+        import ctypes
+        n = ctypes.windll.kernel32.LCMapStringW(
+            0x0804, 0x02000000, text, -1, None, 0)
+        if not n:
+            return text
+        buf = ctypes.create_unicode_buffer(n)
+        ctypes.windll.kernel32.LCMapStringW(
+            0x0804, 0x02000000, text, -1, buf, n)
+        return buf.value
+    except Exception:
+        return text
 
 # SEACO 热词文件: 每行一个词(可带权重)。
 # 注意: SEACO 的 generate_hotwords_list 用 codecs.open(r) 按系统默认编码(GBK)
@@ -71,6 +90,20 @@ def get_model():
         if not snap:
             raise RuntimeError("whisper 本地模型未找到, 请先下载到 " + wh_dir)
         _model = WhisperModel(snap, device=device, compute_type=compute)
+        # whisper 热词: hotwords 参数会转成 initial_prompt 提示词引导解码
+        # (文件为 UTF-8, 每行 "词 权重", 只需词部分)
+        _hotwords = []
+        if os.path.exists(HOTWORD_FILE):
+            try:
+                for line in open(HOTWORD_FILE, encoding="gbk"):
+                    word = line.strip().split()[0] if line.strip() else ""
+                    if word:
+                        _hotwords.append(word)
+            except Exception:
+                pass
+        if _hotwords:
+            _model.hotwords = _hotwords
+            print(f"[funasr_server] whisper 热词已加载: {len(_hotwords)} 个", flush=True)
         print(f"[funasr_server] whisper-medium({device}) 加载完成 ({time.time()-t0:.1f}s)", flush=True)
         return _model
     from funasr import AutoModel
@@ -112,7 +145,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path.startswith("/health"):
-            self._send(200, {"status": "ok", "model_loaded": _model is not None})
+            # 返回引擎信息, 便于客户端校验引擎是否匹配
+            self._send(200, {
+                "status": "ok",
+                "engine": ENGINE,
+                "model_loaded": _model is not None,
+            })
         else:
             self._send(404, {"error": "not found"})
 
@@ -134,7 +172,13 @@ class Handler(BaseHTTPRequestHandler):
             engine = ENGINE
             if ENGINE == "whisper":
                 model = get_model()
-                segments, info = model.transcribe(audio, language=None, vad_filter=True)
+                # hotwords: 引导解码, 提升中文口语/生僻词识别 (faster-whisper 需字符串)
+                hotwords = getattr(model, "hotwords", None)
+                hw_str = ", ".join(hotwords) if hotwords else None
+                segments, info = model.transcribe(
+                    audio, language=None, vad_filter=True,
+                    hotwords=hw_str, initial_prompt=hw_str,
+                )
                 text = "".join(s.text.strip() + (" " if s.text.strip() else "") for s in segments).strip()
                 lang = info.language
             elif ENGINE == "seaco":
@@ -153,7 +197,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, {
                 "engine": engine,
                 "language": lang,
-                "text": text,
+                "text": _t2s(text),  # 繁体→简体(whisper 中文输出可能为繁体)
                 "segments": 0,
                 "transcribe_s": round(elapsed, 2),
             })
@@ -209,9 +253,25 @@ def ensure_server(port=DEFAULT_PORT, wait=180):
     """确保服务在跑;未启动则拉起并等待模型就绪。返回 (ok, msg)。
 
     funasr 装在 videonote venv 里,必须用该 venv 的 python 启动服务。
+    引擎由环境变量 VOICE_ENGINE 决定;子进程继承它,保证各入口统一引擎。
     """
+    # 引擎校验: 已在跑的实例引擎不匹配时, 杀掉由新实例接管
     if server_alive(port):
-        return True, "already running"
+        try:
+            req = urllib.request.urlopen(
+                f"http://127.0.0.1:{port}/health", timeout=1.5)
+            running_engine = (json.loads(req.read() or b"{}") or {}).get("engine")
+        except Exception:
+            running_engine = None
+        if running_engine == os.environ.get("VOICE_ENGINE", "seaco"):
+            # 防止双开: 确认端口只有一个监听者, 否则清理后重启
+            if _count_listeners(port) <= 1:
+                return True, "already running"
+            _kill_stale(port)
+        else:
+            # 引擎不匹配(如想用 seaco 却在跑 whisper): 杀掉重启
+            print(f"[ensure_server] 引擎不匹配: 在跑 {running_engine}, 需要 {os.environ.get('VOICE_ENGINE', 'whisper')}, 重启", flush=True)
+            _kill_stale(port)
     vn_py = os.path.join(VN, ".venv", "Scripts", "python.exe")
     if not os.path.exists(vn_py):
         vn_py = sys.executable
@@ -229,6 +289,41 @@ def ensure_server(port=DEFAULT_PORT, wait=180):
             return True, f"started ({time.time()-t0:.0f}s)"
         time.sleep(2)
     return False, "等待超时"
+
+
+def _count_listeners(port: int) -> int:
+    """统计指定端口上的 LISTENING 进程数。"""
+    try:
+        out = subprocess.run(
+            ["netstat", "-ano"], capture_output=True, text=True,
+            timeout=10, errors="replace",
+        ).stdout
+        return sum(1 for ln in out.splitlines()
+                   if "LISTENING" in ln and f":{port}" in ln)
+    except Exception:
+        return 1
+
+
+def _kill_stale(port: int):
+    """杀掉占用端口的残留进程(双开清理)。"""
+    try:
+        out = subprocess.run(
+            ["netstat", "-ano"], capture_output=True, text=True,
+            timeout=10, errors="replace",
+        ).stdout
+        pids = {ln.split()[-1] for ln in out.splitlines()
+                if "LISTENING" in ln and f":{port}" in ln and ln.split()[-1].isdigit()}
+        for pid in pids:
+            pid_self = os.getpid()
+            if pid == str(pid_self):
+                continue
+            try:
+                subprocess.run(["taskkill", "/F", "/PID", pid],
+                               capture_output=True, timeout=10)
+            except Exception:
+                pass
+    except Exception:
+        pass
 
 
 def transcribe(audio: str, port=DEFAULT_PORT, timeout=120):

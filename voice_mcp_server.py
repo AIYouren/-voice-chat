@@ -49,6 +49,28 @@ TOOLS = [
             },
         },
     },
+    {
+        "name": "voice_speak",
+        "description": (
+            "文字转语音(TTS)朗读中文文本, 让 Claude 开口说话。"
+            "用于语音对话场景: 识别到用户语音后, 用语音回复。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "text": {
+                    "type": "string",
+                    "description": "要朗读的文本(会去掉 markdown 符号)",
+                },
+                "voice": {
+                    "type": "string",
+                    "description": "音色, 默认 zh-CN-YunxiNeural (男声阳光)",
+                    "default": "zh-CN-YunxiNeural",
+                },
+            },
+            "required": ["text"],
+        },
+    },
 ]
 
 
@@ -92,6 +114,17 @@ def handle_call(tool_name, arguments):
         if tool_name == "voice_push_talk":
             log("按住 F8 说话(松开结束, Esc 取消)…")
             ok, rec, info = record_push_talk(timeout_s)
+        elif tool_name == "voice_speak":
+            import voice_tts
+            text = str(arguments.get("text", "")).strip()
+            if not text:
+                return {"isError": True, "content": [{"type": "text", "text": "文本为空"}]}
+            voice = str(arguments.get("voice", voice_tts.DEFAULT_VOICE))
+            log(f"朗读: {text[:30]}{'…' if len(text) > 30 else ''}")
+            path = voice_tts.speak(text, voice=voice)
+            if not path:
+                return {"isError": True, "content": [{"type": "text", "text": "TTS 合成失败"}]}
+            return {"content": [{"type": "text", "text": f"已朗读: {text}"}]}
         else:
             return {"isError": True, "content": [{"type": "text", "text": f"未知工具: {tool_name}"}]}
 

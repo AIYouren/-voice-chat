@@ -17,6 +17,25 @@ Windows 本地语音输入管道:**按住 F8 说话 → 松开自动转写 → �
 | 引擎可切换 | `VOICE_ENGINE=whisper`(默认)/ `seaco` / `sensevoice` |
 | 常驻服务 | 模型只加载一次,后续转写秒级完成 |
 
+## 任务完成提示音 (Clawd on Desk 桌宠)
+
+把「任务完成」提示音安装到 Clawd on Desk 桌宠,每次任务完成时播放:
+
+```bash
+# 1. 生成提示音 (普通中文男声, edge-tts)
+python -c "import voice_tts; voice_tts.speak('任务完成', play=False)"  # 输出到 %TEMP%
+# 复制生成的 mp3 到 assets/complete.mp3 (或放自定义音频)
+
+# 2. 安装到 Clawd (复制音频 + 写入主题配置)
+python install_complete_sound.py          # 默认音色
+python install_complete_sound.py --custom # 自定义音频 assets/complete_custom.mp3
+
+# 3. 重启 Clawd on Desk 生效
+```
+
+安装脚本会复制音频到 `{用户数据}/sound-overrides/clawd/complete.mp3` 并更新主题配置,
+不修改 Clawd 安装目录。
+
 ## 快速开始
 
 ### 1. 安装依赖
